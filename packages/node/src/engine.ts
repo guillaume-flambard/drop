@@ -1101,7 +1101,7 @@ export class NodeEngine extends EventEmitter {
    */
   async answer(dropId: string, raw: unknown): Promise<boolean> {
     const item = this.inbox.get(dropId);
-    if (item?.kind !== 'approval') return false;
+    if (item?.kind !== 'approval' || item.expiresAt <= this.now()) return false;
     const answer = checkHumanAnswer(raw);
     this.inbox.delete(dropId);
     this.changed();
@@ -1113,7 +1113,7 @@ export class NodeEngine extends EventEmitter {
 
   async review(dropId: string, decision: 'send' | 'discard', redactions: string[] = []): Promise<boolean> {
     const item = this.inbox.get(dropId);
-    if (item?.kind !== 'review') return false;
+    if (item?.kind !== 'review' || item.expiresAt <= this.now()) return false;
     this.inbox.delete(dropId);
     this.changed();
     const message: Message = { type: 'review_decision', dropId, decision, redactions };
@@ -1747,9 +1747,20 @@ export class NodeEngine extends EventEmitter {
     return { type: 'drop_error', dropId: message.dropId, code: 'E_OUTPUT_INVALID', message: 'Fait reçu invalide.' };
   }
 
+  /**
+   * A decision counts by when it reaches this node, not by the approver's clock. The tick settles expired drops each
+   * second; one that arrives in between is ignored and logged, and the tick then sends E_EXPIRED as usual.
+   */
+  private decidedTooLate(drop: ExecutorDrop, deadline: number, from: NodeId): boolean {
+    if (deadline > this.now()) return false;
+    this.log({ event: 'decision_ignored', code: 'E_EXPIRED', dropId: drop.dropId, peer: from });
+    return true;
+  }
+
   private async onApprovalDecision(from: NodeId, message: MessageOf<'approval_decision'>): Promise<void> {
     const drop = this.executing.get(message.dropId);
     if (drop?.state !== 'awaiting_approval' || !drop.card.approverNodeIds.includes(from)) return;
+    if (this.decidedTooLate(drop, drop.expiresAt, from)) return;
     drop.approver = from;
     drop.timestamps.decided = this.now();
     if (message.decision !== 'allow_once') {
@@ -1801,6 +1812,7 @@ export class NodeEngine extends EventEmitter {
   private async onHumanAnswer(from: NodeId, message: MessageOf<'human_answer'>): Promise<void> {
     const drop = this.executing.get(message.dropId);
     if (drop?.state !== 'awaiting_approval' || !drop.card.approverNodeIds.includes(from)) return;
+    if (this.decidedTooLate(drop, drop.expiresAt, from)) return;
     drop.approver = from;
     drop.timestamps.decided = this.now();
     drop.funding = undefined;
@@ -1846,6 +1858,7 @@ export class NodeEngine extends EventEmitter {
   private async onReviewDecision(from: NodeId, message: MessageOf<'review_decision'>): Promise<void> {
     const drop = this.executing.get(message.dropId);
     if (drop?.state !== 'in_review' || drop.reviewed || drop.approver !== from || !drop.output) return;
+    if (this.decidedTooLate(drop, drop.reviewExpiresAt ?? 0, from)) return;
     drop.reviewed = true;
     if (message.decision === 'discard') {
       drop.state = 'failed';
